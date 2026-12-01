@@ -4,5 +4,5 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-minilibx = "0.2.1"
+minifb = { version = "0.29", default-features = false, features = ["x11"] }
 rfd = "0.10"
