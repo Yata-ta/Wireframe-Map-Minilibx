@@ -1,121 +1,195 @@
-use std::fs::File;
-//use std::io;
-use std::io::Read;
-use rfd::FileDialog;
+use std::{fmt, fs, path::Path};
 
-
-
-pub struct Point {
-    x: i32,
-    y: i32,
-    z: i32,
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex {
+    pub height: i32,
+    pub color: Option<u32>,
 }
 
+#[derive(Debug)]
+pub struct Map {
+    pub width: usize,
+    pub height: usize,
+    pub vertices: Vec<Vertex>,
+    pub min_height: i32,
+    pub max_height: i32,
+}
 
-pub fn open_and_read_fdf_file() -> Option<String> {
-    // Open a file dialog and restrict selection to .fdf files
-    let file_dialog = FileDialog::new()
-        .add_filter("FDF files", &["fdf"]); // Restrict to .fdf files
+#[derive(Debug, PartialEq)]
+pub struct ParseError {
+    pub line: usize,
+    pub column: usize,
+    pub message: String,
+}
 
-    // Show the file dialog and let the user pick a file
-    let file_path = file_dialog.pick_file(); // Opens the file dialog
+impl ParseError {
+    fn new(line: usize, column: usize, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            column,
+            message: message.into(),
+        }
+    }
+}
 
-    // Check if a file was selected
-    match file_path {
-        Some(path) => {
-            // Try to open the selected file
-            let open_result = File::open(&path);
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "line {}, column {}: {}",
+            self.line, self.column, self.message
+        )
+    }
+}
 
-            // Check if the file was successfully opened
-            match open_result {
-                Ok(mut file) => {
-                    let mut contents = String::new();
+impl std::error::Error for ParseError {}
 
-                    // Try to read the file's contents into the string
-                    let read_result = file.read_to_string(&mut contents);
+impl Map {
+    pub fn parse(contents: &str) -> Result<Self, ParseError> {
+        let lines: Vec<_> = contents.lines().collect();
+        let first = lines
+            .iter()
+            .position(|line| !line.trim().is_empty())
+            .ok_or_else(|| ParseError::new(1, 1, "map is empty"))?;
+        let last = lines
+            .iter()
+            .rposition(|line| !line.trim().is_empty())
+            .expect("a nonempty first line exists");
+        let mut vertices = Vec::new();
+        let mut width = 0;
+        let mut min_height = i32::MAX;
+        let mut max_height = i32::MIN;
 
-                    // Check if reading the file was successful
-                    match read_result {
-                        Ok(_) => {
-                            return Some(contents);
-                        },
-                        Err(_) => {
-                            return None; // Return None if reading failed
+        for (row, line) in lines.iter().enumerate().take(last + 1).skip(first) {
+            let mut count = 0;
+            let mut offset = 0;
+            let mut column = 1;
+            for token in line.split_whitespace() {
+                let start = offset + line[offset..].find(token).expect("token belongs to line");
+                column += line[offset..start].chars().count();
+                let (height, color) = match token.split_once(',') {
+                    Some((height, color)) => (height, Some(color)),
+                    None => (token, None),
+                };
+                let height = height.parse::<i32>().map_err(|_| {
+                    ParseError::new(
+                        row + 1,
+                        column,
+                        format!("invalid integer height '{height}'"),
+                    )
+                })?;
+                let color = color
+                    .map(|color| {
+                        let hex = color
+                            .strip_prefix("0x")
+                            .or_else(|| color.strip_prefix("0X"))
+                            .unwrap_or("");
+                        if hex.is_empty()
+                            || hex.len() > 6
+                            || !hex.bytes().all(|c| c.is_ascii_hexdigit())
+                        {
+                            return Err(ParseError::new(
+                                row + 1,
+                                column,
+                                format!("invalid RGB color '{color}'; expected 0x000000..0xFFFFFF"),
+                            ));
                         }
-                    }
-                }
-                Err(_) => {
-                    return None; // Return None if opening the file failed
-                }
+                        u32::from_str_radix(hex, 16)
+                            .map_err(|err| ParseError::new(row + 1, column, err.to_string()))
+                    })
+                    .transpose()?;
+                min_height = min_height.min(height);
+                max_height = max_height.max(height);
+                vertices.push(Vertex { height, color });
+                count += 1;
+                offset = start + token.len();
+                column += token.chars().count();
+            }
+            if count == 0 {
+                return Err(ParseError::new(row + 1, 1, "blank row inside map"));
+            }
+            if row == first {
+                width = count;
+            } else if count != width {
+                return Err(ParseError::new(
+                    row + 1,
+                    line.chars().count() + 1,
+                    format!("ragged row: expected {width} vertices, found {count}"),
+                ));
             }
         }
-        None => {
-            return None; // Return None if no file was selected
-        }
+        Ok(Self {
+            width,
+            height: last - first + 1,
+            vertices,
+            min_height,
+            max_height,
+        })
     }
 }
 
-
-
-
-pub fn populate_matrix(file_content: String) -> Vec<Vec<Point>> {
-
-
-    let mut matrix = Vec::new();
-
-
-    for (y, line) in file_content.lines().enumerate() {
-        let mut row = Vec::new();
-
-
-        for (x, z_str) in line.split_whitespace().enumerate() {
-
-            let z_int = z_str.parse::<i32>();
-
-            match z_int {
-
-
-                Ok(z_int)=>{
-
-                    let point = Point {
-                        x: x as i32, 
-                        y: y as i32, 
-                        z: z_int       
-                    };
-
-                    row.push(point);
-
-    
-
-                },
-                Err(err) =>{
-                    println!("Error populate matrix - {}", err)
-                }
-
-            }
-
-
-        }
-
-        matrix.push(row);
-
-
-    }
-
-    return matrix;
-
+pub fn load(path: &Path) -> Result<Map, String> {
+    let contents =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Map::parse(&contents).map_err(|error| format!("{}: {error}", path.display()))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn parses_signed_heights_colors_and_whitespace() {
+        let map = Map::parse("\r\n  -2,0xff\t+3 \r\n0,0XAbCdEf 1,0x0\r\n \r\n").unwrap();
+        assert_eq!((map.width, map.height), (2, 2));
+        assert_eq!((map.min_height, map.max_height), (-2, 3));
+        assert_eq!(map.vertices[0].color, Some(0xff));
+        assert_eq!(map.vertices[1].color, None);
+        assert_eq!(map.vertices[2].color, Some(0xabcdef));
+        assert_eq!(map.vertices[3].color, Some(0));
+    }
 
-
-pub fn print_matrix(matrix: &Vec<Vec<Point>>) {
-    for row in matrix.iter() {
-        for point in row.iter() {
-            // Print each Point in the format: (x, y, z)
-            print!("({},{},{}) ", point.x, point.y, point.z);
+    #[test]
+    fn rejects_invalid_maps_without_skipping_vertices() {
+        for input in [
+            "",
+            " \n ",
+            "1 2\n3",
+            "1\n\n2",
+            "1 nope",
+            "1.5",
+            "2147483648",
+            "1,ff",
+            "1,0x",
+            "1,0x1000000",
+            "1,0xgg",
+            "1,0xff,0xff",
+        ] {
+            assert!(Map::parse(input).is_err(), "accepted {input:?}");
         }
-        // Print a newline after each row
-        println!();
+        let error = Map::parse("\n1 2\n 3 bad").unwrap_err();
+        assert_eq!((error.line, error.column), (3, 4));
+    }
+
+    #[test]
+    fn validates_every_bundled_map_including_known_ragged_fixture() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("maps");
+        let mut count = 0;
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|extension| extension == "fdf") {
+                let contents = fs::read_to_string(&path).unwrap();
+                if path.file_name().unwrap() == "pylone.fdf" {
+                    let error = Map::parse(&contents).unwrap_err();
+                    assert_eq!((error.line, error.column), (20, 109));
+                    assert_eq!(error.message, "ragged row: expected 48 vertices, found 47");
+                } else {
+                    let map = load(&path).unwrap_or_else(|error| panic!("{error}"));
+                    assert_eq!(map.vertices.len(), map.width * map.height);
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 0, "no bundled fixtures found");
     }
 }
